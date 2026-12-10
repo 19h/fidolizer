@@ -181,10 +181,17 @@ std::vector<std::uint8_t> sw(std::uint16_t code) {
   return {static_cast<std::uint8_t>(code >> 8), static_cast<std::uint8_t>(code)};
 }
 
+// Id version 0x01 seals the 32-byte private key, 0x02 a length-prefixed
+// Secure Enclave key blob and binds the version into the AAD.
 std::vector<std::uint8_t> wrapCredential(const Credential& cred, std::span<const std::uint8_t, 32> key,
                                          std::span<const std::uint8_t, 32> rp_hash) {
   std::vector<std::uint8_t> plain;
-  plain.insert(plain.end(), cred.priv.begin(), cred.priv.end());
+  if (cred.enclave_key.empty()) {
+    plain.insert(plain.end(), cred.priv.begin(), cred.priv.end());
+  } else {
+    putBe16(plain, static_cast<std::uint16_t>(cred.enclave_key.size()));
+    plain.insert(plain.end(), cred.enclave_key.begin(), cred.enclave_key.end());
+  }
   plain.push_back(cred.cred_protect);
   plain.push_back(static_cast<std::uint8_t>(cred.hmac_secret.size()));
   plain.insert(plain.end(), cred.hmac_secret.begin(), cred.hmac_secret.end());
@@ -193,10 +200,12 @@ std::vector<std::uint8_t> wrapCredential(const Credential& cred, std::span<const
   auto nonce_bytes = randomBytes(12);
   std::array<std::uint8_t, 12> nonce{};
   std::memcpy(nonce.data(), nonce_bytes.data(), nonce_bytes.size());
-  auto sealed = aes256GcmEncrypt(key, nonce, rp_hash, plain);
+  std::vector<std::uint8_t> aad(rp_hash.begin(), rp_hash.end());
+  if (!cred.enclave_key.empty()) aad.push_back(0x02);
+  auto sealed = aes256GcmEncrypt(key, nonce, aad, plain);
   OPENSSL_cleanse(plain.data(), plain.size());
   std::vector<std::uint8_t> id;
-  id.push_back(0x01);
+  id.push_back(cred.enclave_key.empty() ? 0x01 : 0x02);
   const auto alg = static_cast<std::uint16_t>(static_cast<std::int16_t>(cred.alg));
   id.push_back(static_cast<std::uint8_t>(alg >> 8));
   id.push_back(static_cast<std::uint8_t>(alg));
@@ -208,19 +217,28 @@ std::vector<std::uint8_t> wrapCredential(const Credential& cred, std::span<const
 std::optional<Credential> unwrapCredential(std::span<const std::uint8_t> id,
                                            std::span<const std::uint8_t, 32> key,
                                            std::span<const std::uint8_t, 32> rp_hash) {
-  if (id.size() < 31 || id[0] != 0x01) return std::nullopt;
+  if (id.size() < 31 || (id[0] != 0x01 && id[0] != 0x02)) return std::nullopt;
   std::array<std::uint8_t, 12> nonce{};
   std::memcpy(nonce.data(), id.data() + 3, 12);
-  auto plain = aes256GcmDecrypt(key, nonce, rp_hash, id.subspan(15));
-  if (plain.size() < 35) return std::nullopt;
+  std::vector<std::uint8_t> aad(rp_hash.begin(), rp_hash.end());
+  if (id[0] == 0x02) aad.push_back(0x02);
+  auto plain = aes256GcmDecrypt(key, nonce, aad, id.subspan(15));
+  std::size_t at = 32;
+  if (id[0] == 0x02 && plain.size() >= 2) at = 2 + ((std::size_t{plain[0]} << 8) | plain[1]);
+  if (plain.size() < at + 3) return std::nullopt;
   Credential cred;
   cred.wrapped = true;
-  std::memcpy(cred.priv.data(), plain.data(), 32);
-  cred.cred_protect = plain[32];
-  const std::size_t hmac_len = plain[33];
-  if (34 + hmac_len >= plain.size()) return std::nullopt;
-  cred.hmac_secret.assign(plain.begin() + 34, plain.begin() + 34 + static_cast<std::ptrdiff_t>(hmac_len));
-  const std::size_t blob_at = 34 + hmac_len;
+  if (id[0] == 0x01) {
+    std::memcpy(cred.priv.data(), plain.data(), 32);
+  } else {
+    cred.enclave_key.assign(plain.begin() + 2, plain.begin() + static_cast<std::ptrdiff_t>(at));
+  }
+  cred.cred_protect = plain[at];
+  const std::size_t hmac_len = plain[at + 1];
+  if (at + 2 + hmac_len >= plain.size()) return std::nullopt;
+  cred.hmac_secret.assign(plain.begin() + static_cast<std::ptrdiff_t>(at + 2),
+                          plain.begin() + static_cast<std::ptrdiff_t>(at + 2 + hmac_len));
+  const std::size_t blob_at = at + 2 + hmac_len;
   const std::size_t blob_len = plain[blob_at];
   if (blob_at + 1 + blob_len != plain.size()) return std::nullopt;
   cred.cred_blob.assign(plain.begin() + static_cast<std::ptrdiff_t>(blob_at + 1), plain.end());
@@ -258,17 +276,31 @@ std::vector<std::uint8_t> authenticatorData(std::span<const std::uint8_t, 32> rp
   return out;
 }
 
-std::vector<std::uint8_t> signEs256(std::span<const std::uint8_t, 32> priv,
-                                    std::span<const std::uint8_t> message) {
-  std::array<std::uint8_t, 32> scalar{};
-  std::memcpy(scalar.data(), priv.data(), 32);
-  return P256Key::fromPrivate(scalar).sign(message);
+P256Public newCredentialKey(Credential& cred, KeyBackend keys) {
+  if (keys == KeyBackend::Enclave) {
+    auto fresh = enclaveGenerate();
+    cred.enclave_key = std::move(fresh.blob);
+    return fresh.pub;
+  }
+  auto fresh = P256Key::generate();
+  std::memcpy(cred.priv.data(), fresh.privateKey().data(), 32);
+  return fresh.publicKey();
+}
+
+P256Public credentialPublic(const Credential& cred) {
+  if (!cred.enclave_key.empty()) return enclavePublic(cred.enclave_key);
+  return P256Key::fromPrivate(cred.priv).publicKey();
+}
+
+std::vector<std::uint8_t> signEs256(const Credential& cred, std::span<const std::uint8_t> message) {
+  if (!cred.enclave_key.empty()) return enclaveSign(cred.enclave_key, message);
+  return P256Key::fromPrivate(cred.priv).sign(message);
 }
 
 }  // namespace
 
-Authenticator::Authenticator(StateStore& store, Presence& presence)
-    : store_(store), presence_(presence) {}
+Authenticator::Authenticator(StateStore& store, Presence& presence, KeyBackend keys)
+    : store_(store), presence_(presence), keys_(keys) {}
 
 void Authenticator::setPin(std::string_view pin) {
   if (pin.size() < store_.state().min_pin_length || pin.size() > 63) {
@@ -359,7 +391,7 @@ std::vector<std::uint8_t> Authenticator::getInfo() const {
       {5, Cbor::integer(static_cast<std::int64_t>(kMaxMessage))},
       {6, Cbor::array({Cbor::integer(2), Cbor::integer(1)})},
       {7, Cbor::integer(32)},
-      {8, Cbor::integer(255)},
+      {8, Cbor::integer(1023)},
       {9, Cbor::array({Cbor::text("usb")})},
       {10, Cbor::array({Cbor::textMap({{"alg", Cbor::integer(-7)}, {"type", Cbor::text("public-key")}})})},
       {13, Cbor::integer(store_.state().min_pin_length)},
@@ -530,8 +562,7 @@ std::vector<std::uint8_t> Authenticator::makeCredential(std::span<const std::uin
   }
 
   Credential cred;
-  auto fresh = P256Key::generate();
-  std::memcpy(cred.priv.data(), fresh.privateKey().data(), 32);
+  const P256Public pub = newCredentialKey(cred, keys_);
   cred.alg = -7;
   cred.rp_id = rp_id_v->text();
   cred.rp_name = rp_name;
@@ -563,7 +594,6 @@ std::vector<std::uint8_t> Authenticator::makeCredential(std::span<const std::uin
   }
   const auto counter = ++store_.state().global_counter;
   if (options.rk) store_.state().credentials.back().sign_count = counter;
-  const P256Public pub = fresh.publicKey();
   auto auth_data = authenticatorData(rp_hash, flags, counter, store_.state().aaguid, &cred.id, &pub,
                                      extensions ? &*extensions : nullptr);
   std::vector<std::uint8_t> signed_data = auth_data;
@@ -818,7 +848,7 @@ std::vector<std::uint8_t> Authenticator::getNextAssertion(Keepalive& io) {
                                      extensions ? &*extensions : nullptr);
   std::vector<std::uint8_t> message = auth_data;
   message.insert(message.end(), pending_.client_data_hash.begin(), pending_.client_data_hash.end());
-  const auto signature = signEs256(cred.priv, message);
+  const auto signature = signEs256(cred, message);
   store_.save();
 
   std::vector<std::pair<std::int64_t, Cbor>> fields;
@@ -1118,9 +1148,7 @@ std::vector<std::uint8_t> Authenticator::credMgmt(std::uint8_t cmd, std::span<co
   };
 
   auto cred_response = [&](const Credential& cred, bool with_total, std::int64_t total) {
-    std::array<std::uint8_t, 32> scalar{};
-    std::memcpy(scalar.data(), cred.priv.data(), 32);
-    const auto pub = P256Key::fromPrivate(scalar).publicKey();
+    const auto pub = credentialPublic(cred);
     std::vector<std::pair<std::int64_t, Cbor>> fields;
     fields.emplace_back(6, Cbor::textMap({
                                 {"id", Cbor::bytes(cred.user_id)},
@@ -1318,7 +1346,7 @@ std::vector<std::uint8_t> Authenticator::u2f(std::span<const std::uint8_t> apdu,
       signed_data.push_back(presence);
       putBe32(signed_data, counter);
       signed_data.insert(signed_data.end(), challenge.begin(), challenge.end());
-      auto signature = signEs256(cred->priv, signed_data);
+      auto signature = signEs256(*cred, signed_data);
       store_.save();
       std::vector<std::uint8_t> response{presence};
       putBe32(response, counter);

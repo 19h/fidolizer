@@ -28,10 +28,13 @@ class NullKeepalive final : public Keepalive {
   bool cancelled_{false};
 };
 
+// Where new credential private keys live. Existing credentials keep theirs.
+enum class KeyBackend { File, Enclave };
+
 // CTAP 2.1 / U2F authenticator. CBOR responses are status byte || payload.
 class Authenticator {
  public:
-  Authenticator(StateStore& store, Presence& presence);
+  Authenticator(StateStore& store, Presence& presence, KeyBackend keys = KeyBackend::File);
 
   std::vector<std::uint8_t> cbor(std::span<const std::uint8_t> payload, Keepalive& io);
   std::vector<std::uint8_t> u2f(std::span<const std::uint8_t> apdu, Keepalive& io);
@@ -44,6 +47,7 @@ class Authenticator {
  private:
   StateStore& store_;
   Presence& presence_;
+  KeyBackend keys_;
   std::chrono::steady_clock::time_point booted_{std::chrono::steady_clock::now()};
 
   struct PinUvToken {

@@ -71,21 +71,26 @@ const Cbor& need(const Cbor& map, std::int64_t key, const char* what) {
 }
 
 Cbor encodeCredential(const Credential& cred) {
-  return Cbor::intMap({
+  std::vector<std::pair<std::int64_t, Cbor>> fields{
       {1, Cbor::bytes(cred.id)},
       {2, Cbor::text(cred.rp_id)},
       {3, Cbor::text(cred.rp_name)},
       {4, Cbor::bytes(cred.user_id)},
       {5, Cbor::text(cred.user_name)},
       {6, Cbor::text(cred.user_display_name)},
-      {7, Cbor::bytes(std::span<const std::uint8_t>(cred.priv.data(), cred.priv.size()))},
       {8, Cbor::integer(cred.alg)},
       {9, Cbor::integer(cred.sign_count)},
       {10, Cbor::boolean(cred.discoverable)},
       {11, Cbor::integer(cred.cred_protect)},
       {12, Cbor::bytes(cred.hmac_secret)},
       {13, Cbor::bytes(cred.cred_blob)},
-  });
+  };
+  if (cred.enclave_key.empty()) {
+    fields.emplace_back(7, Cbor::bytes(std::span<const std::uint8_t>(cred.priv.data(), cred.priv.size())));
+  } else {
+    fields.emplace_back(14, Cbor::bytes(cred.enclave_key));
+  }
+  return Cbor::intMap(std::move(fields));
 }
 
 Credential decodeCredential(const Cbor& value) {
@@ -99,7 +104,11 @@ Credential decodeCredential(const Cbor& value) {
   if (const Cbor* name = value.find(6); name && name->kind() == Cbor::Kind::Text) {
     cred.user_display_name = name->text();
   }
-  cred.priv = arr32(need(value, 7, "priv").bytes(), "credential private key");
+  if (const Cbor* enclave = value.find(14); enclave && enclave->kind() == Cbor::Kind::Bytes) {
+    cred.enclave_key = enclave->bytes();
+  } else {
+    cred.priv = arr32(need(value, 7, "priv").bytes(), "credential private key");
+  }
   cred.alg = need(value, 8, "alg").integer();
   cred.sign_count = static_cast<std::uint32_t>(need(value, 9, "counter").integer());
   cred.discoverable = need(value, 10, "rk").boolean();

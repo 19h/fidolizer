@@ -14,9 +14,11 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -147,20 +149,20 @@ struct Session {
   fidolizer::Ctaphid hid;
   std::uint32_t cid{0};
 
-  static std::unique_ptr<Session> open() {
+  static std::unique_ptr<Session> open(fidolizer::KeyBackend keys = fidolizer::KeyBackend::File) {
     char tmpl[] = "/tmp/fidolizer-test-XXXXXX";
     if (mkdtemp(tmpl) == nullptr) {
       std::cerr << "mkdtemp failed\n";
       std::exit(1);
     }
-    return std::make_unique<Session>(tmpl);
+    return std::make_unique<Session>(tmpl, keys);
   }
 
-  explicit Session(const char* path)
+  Session(const char* path, fidolizer::KeyBackend keys)
       : dir(path),
         store(fidolizer::StateStore::open(dir / "state.cbor")),
         presence(fidolizer::PresenceMode::Auto),
-        authenticator(store, presence),
+        authenticator(store, presence, keys),
         hid(authenticator, transport) {
     std::array<std::uint8_t, 8> nonce{1, 2, 3, 4, 5, 6, 7, 8};
     auto init = exchange(hid, transport, 0xffffffffu, 0x06, nonce);
@@ -880,6 +882,127 @@ void testWebAuthnIoOptions() {
   CHECK(created_json->find("response")->find("publicKeyAlgorithm")->integer() == -7);
 }
 
+#if defined(__APPLE__)
+struct Created {
+  std::string id;
+  fidolizer::P256Public pub;
+};
+
+std::optional<Created> webauthnCreate(fidolizer::Authenticator& authenticator, const char* resident_key) {
+  auto created_json = fidolizer::Json::parse(fidolizer::transactWebAuthn(
+      authenticator,
+      webauthnRequest(
+          "create",
+          fidolizer::Json::object({
+              {"authenticatorSelection",
+               fidolizer::Json::object({
+                   {"residentKey", fidolizer::Json::str(resident_key)},
+                   {"userVerification", fidolizer::Json::str("required")},
+               })},
+              {"challenge", fidolizer::Json::str(fidolizer::base64UrlEncode(std::vector<std::uint8_t>(32, 0x55)))},
+              {"pubKeyCredParams",
+               fidolizer::Json::array({fidolizer::Json::object({
+                   {"alg", fidolizer::Json::integer(-7)},
+                   {"type", fidolizer::Json::str("public-key")},
+               })})},
+              {"rp", fidolizer::Json::object({{"id", fidolizer::Json::str("example.com")}})},
+              {"user", fidolizer::Json::object({
+                          {"displayName", fidolizer::Json::str("Cy")},
+                          {"id", fidolizer::Json::str(fidolizer::base64UrlEncode(std::vector<std::uint8_t>{9}))},
+                          {"name", fidolizer::Json::str("cy")},
+                      })},
+          }))
+          .dump()));
+  if (!created_json || created_json->find("response") == nullptr) {
+    std::cerr << "enclave create failed " << (created_json ? created_json->dump() : std::string("unparsed")) << '\n';
+    return std::nullopt;
+  }
+  auto spki = fidolizer::base64UrlDecode(created_json->find("response")->find("publicKey")->text());
+  if (!spki || spki->size() != 27 + 64) return std::nullopt;
+  Created out{created_json->find("rawId")->text(), {}};
+  std::memcpy(out.pub.x.data(), spki->data() + 27, 32);
+  std::memcpy(out.pub.y.data(), spki->data() + 59, 32);
+  return out;
+}
+
+bool webauthnGetVerifies(fidolizer::Authenticator& authenticator, const Created& cred) {
+  auto asserted_json = fidolizer::Json::parse(fidolizer::transactWebAuthn(
+      authenticator,
+      webauthnRequest(
+          "get",
+          fidolizer::Json::object({
+              {"allowCredentials",
+               fidolizer::Json::array({fidolizer::Json::object({
+                   {"id", fidolizer::Json::str(cred.id)},
+                   {"type", fidolizer::Json::str("public-key")},
+               })})},
+              {"challenge", fidolizer::Json::str(fidolizer::base64UrlEncode(std::vector<std::uint8_t>(32, 0x66)))},
+              {"rpId", fidolizer::Json::str("example.com")},
+              {"userVerification", fidolizer::Json::str("required")},
+          }))
+          .dump()));
+  if (!asserted_json || asserted_json->find("response") == nullptr) {
+    std::cerr << "enclave get failed " << (asserted_json ? asserted_json->dump() : std::string("unparsed")) << '\n';
+    return false;
+  }
+  const fidolizer::Json& response = *asserted_json->find("response");
+  auto client = fidolizer::base64UrlDecode(response.find("clientDataJSON")->text());
+  auto auth = fidolizer::base64UrlDecode(response.find("authenticatorData")->text());
+  auto sig = fidolizer::base64UrlDecode(response.find("signature")->text());
+  if (!client || !auth || !sig) return false;
+  const auto hash = fidolizer::sha256(*client);
+  std::vector<std::uint8_t> message = *auth;
+  message.insert(message.end(), hash.begin(), hash.end());
+  return fidolizer::verifyEs256(cred.pub, message, *sig);
+}
+
+void testEnclaveKeys() {
+  try {
+    fidolizer::enclaveGenerate();
+  } catch (const std::exception& ex) {
+    std::cout << "skip Secure Enclave keys: " << ex.what() << '\n';
+    return;
+  }
+  auto owned = Session::open(fidolizer::KeyBackend::Enclave);
+  Session& session = *owned;
+  fidolizer::Authenticator file_keys(session.store, session.presence);
+  const auto from_file = webauthnCreate(file_keys, "required");
+  const auto resident = webauthnCreate(session.authenticator, "required");
+  const auto wrapped = webauthnCreate(session.authenticator, "discouraged");
+  CHECK(from_file && resident && wrapped);
+  if (!from_file || !resident || !wrapped) return;
+  CHECK(webauthnGetVerifies(session.authenticator, *from_file));
+  CHECK(webauthnGetVerifies(session.authenticator, *resident));
+  CHECK(webauthnGetVerifies(session.authenticator, *wrapped));
+  CHECK(fidolizer::base64UrlDecode(wrapped->id)->size() <= 1023);
+
+  auto reopened = fidolizer::StateStore::open(session.store.path());
+  fidolizer::Presence presence(fidolizer::PresenceMode::Auto);
+  fidolizer::Authenticator fresh(reopened, presence, fidolizer::KeyBackend::Enclave);
+  CHECK(webauthnGetVerifies(fresh, *from_file));
+  CHECK(webauthnGetVerifies(fresh, *resident));
+  CHECK(webauthnGetVerifies(fresh, *wrapped));
+
+  const int fd = ::open(session.store.path().c_str(), O_RDONLY);
+  CHECK(fd >= 0);
+  std::vector<std::uint8_t> raw(16384);
+  const ssize_t n = ::read(fd, raw.data(), raw.size());
+  ::close(fd);
+  CHECK(n > 0);
+  raw.resize(n > 0 ? static_cast<std::size_t>(n) : 0);
+  auto state = fidolizer::Cbor::decode(raw);
+  CHECK(state.has_value());
+  if (!state) return;
+  const auto& creds = state->find(10)->array();
+  CHECK(creds.size() == 2);
+  for (const auto& cred : creds) {
+    const bool enclave = cred.find(14) != nullptr;
+    CHECK(enclave == (fidolizer::base64UrlEncode(cred.find(1)->bytes()) == resident->id));
+    CHECK(enclave != (cred.find(7) != nullptr));
+  }
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -891,6 +1014,9 @@ int main() {
   testWebAuthnJson();
   testWebAuthnNonResident();
   testWebAuthnIoOptions();
+#if defined(__APPLE__)
+  testEnclaveKeys();
+#endif
   if (g_failed != 0) {
     std::cerr << g_failed << " checks failed\n";
     return 1;

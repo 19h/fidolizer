@@ -16,6 +16,8 @@ struct Credential {
   std::string user_name;
   std::string user_display_name;
   std::array<std::uint8_t, 32> priv{};
+  // Secure Enclave key blob. When set, `priv` is unused.
+  std::vector<std::uint8_t> enclave_key;
   std::int64_t alg{-7};
   std::uint32_t sign_count{0};
   bool discoverable{false};
