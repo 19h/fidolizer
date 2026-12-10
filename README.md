@@ -1,6 +1,6 @@
 # Fidolizer
 
-Fidolizer is a software FIDO2 authenticator. It speaks CTAPHID, CTAP 2.1, and U2F, and it keeps credential private keys in a local state file. A client can reach it in two ways: as a USB HID FIDO device, or, on macOS while System Integrity Protection stays on, through a Chrome extension that forwards `navigator.credentials.create` and `get`.
+Fidolizer is a software FIDO2 authenticator. It speaks CTAPHID, CTAP 2.1, and U2F, and it keeps credential private keys in a local state file or, on macOS, in the Secure Enclave. A client can reach it in two ways: as a USB HID FIDO device, or, on macOS while System Integrity Protection stays on, through a Chrome extension that forwards `navigator.credentials.create` and `get`.
 
 Its AAGUID is `7e0a6c3d-1b94-4e58-9f27-8c4d5a6b7e10`. That value identifies this program. It is not a YubiKey AAGUID and it is not enrolled in the FIDO metadata service.
 
@@ -67,6 +67,7 @@ fidolizer delete <credential-id-hex> [options]
 |---|---|
 | `--state PATH` | State file. Default `$FIDOLIZER_STATE`, or `~/.fidolizer/authenticator.cbor` |
 | `--up MODE` | `prompt` (default), `auto`, or `deny`. `FIDOLIZER_UP` sets the same default |
+| `--keys BACKEND` | `file` (default) or `se`, where new credential keys live. `se` needs macOS. `FIDOLIZER_KEYS` sets the same default |
 | `--vid 0xNNNN` | USB vendor id for `serve`. Default `0x1209` (pid.codes) |
 | `--pid 0xNNNN` | USB product id for `serve`. Default `0xF1D2` |
 | `--pin PIN` | New PIN for `set-pin` and `change-pin`. Omitted, the command reads it from the terminal with echo off |
@@ -82,19 +83,22 @@ fidolizer delete <credential-id-hex> [options]
 
 `set-pin` and `change-pin` accept a PIN of 4 to 63 bytes. `reset --yes` deletes every credential, the PIN, and the attestation key, then writes a new state file.
 
+`--keys se` creates each new CTAP credential key in the Secure Enclave: non-exportable P-256, usable while the Mac is unlocked, with no prompt of its own. Credentials created earlier keep their file keys and keep working. U2F registrations keep file keys, because a U2F key handle holds at most 255 bytes.
+
 `--up auto` approves presence and built-in user verification immediately. `--up deny` refuses both. The default `prompt` is a dialog on macOS and a terminal prompt elsewhere. Tests and unattended Chrome use `auto`.
 
 ## State
 
 The state file is CBOR, mode `0600`. Opening it creates the parent directory and the file when they are missing. It holds:
 
-- credential private keys for discoverable credentials
-- the wrap key used to seal non-discoverable credential ids
+- credential private keys for discoverable credentials created with `--keys file`
+- the Secure Enclave key blob for discoverable credentials created with `--keys se`. Only this Mac's Secure Enclave can use it
+- the wrap key used to seal non-discoverable credential ids. A `file` id seals the private key, an `se` id seals the Secure Enclave key blob and is 360 to 424 bytes
 - the attestation private key and its self-signed certificate
 - the PIN hash, retry counter, and minimum PIN length
 - the AAGUID and the serial string
 
-Treat the file as the authenticator. Copying it copies every credential. `fidolizer` never prints private keys.
+Treat the file as the authenticator. Copying it copies every `file` credential. `fidolizer` never prints private keys.
 
 ## HID device
 
@@ -145,7 +149,7 @@ make
 
 The extension id pinned by the manifest `key` is `dhakjbimnhkkehfjbklbmlacpphjpkdp`. The host manifest's `allowed_origins` already names `chrome-extension://dhakjbimnhkkehfjbklbmlacpphjpkdp/`. The host name is `com.fidolizer.webauthn`.
 
-`extension/fidolizer-webauthn` is the program Chrome launches. Chrome passes no arguments, so the script execs `fidolizer webauthn`. It uses `$FIDOLIZER_BIN` when that is set, then a `fidolizer` next to the script, then `../build/fidolizer`. Presence for that process follows `--up` / `FIDOLIZER_UP`; unattended use wants `FIDOLIZER_UP=auto`.
+`extension/fidolizer-webauthn` is the program Chrome launches. Chrome passes no arguments, so the script execs `fidolizer webauthn`. It uses `$FIDOLIZER_BIN` when that is set, then a `fidolizer` next to the script, then `../build/fidolizer`. Presence for that process follows `--up` / `FIDOLIZER_UP`; unattended use wants `FIDOLIZER_UP=auto`. The key backend follows `FIDOLIZER_KEYS`.
 
 ### What crosses the native-messaging pipe
 
@@ -206,6 +210,7 @@ GetInfo versions are `U2F_V2`, `FIDO_2_0`, and `FIDO_2_1`. Options include `rk`,
 | `src/webauthn.cpp` | Origin, `clientDataJSON`, CTAP options, and `PublicKeyCredential` JSON |
 | `src/store.cpp` | CBOR state file, mode `0600` |
 | `src/crypto.cpp` | P-256, SHA-256, HMAC, PIN key derivation |
+| `src/enclave_macos.mm` | Secure Enclave P-256 keys for `--keys se` |
 | `src/cbor.cpp`, `src/json.cpp` | In-tree CBOR and JSON. No third-party parser |
 | `src/presence.cpp` | `prompt`, `auto`, and `deny` |
 | `src/main.cpp` | CLI and the native-messaging frame |
@@ -222,7 +227,7 @@ make test
 
 CTest runs `fidolizer_tests`. The suite drives the authenticator in process, with a temporary state file and `--up auto`'s presence mode. It covers CBOR and crypto primitives, make-credential and get-assertion, packed attestation, PIN protocol 2, resident keys, hmac-secret, credential management, U2F, and multi-packet CTAPHID.
 
-The WebAuthn checks call `transactWebAuthn`, the same function `fidolizer webauthn` calls. They create a credential and then get it, and they check `clientDataJSON` type, challenge, and origin, the ES256 attestation and assertion signatures, the AAGUID bytes, and state mode `0600`. A second case uses `residentKey: "discouraged"` and checks that the assertion JSON has no `userHandle` while the signature still verifies.
+The WebAuthn checks call `transactWebAuthn`, the same function `fidolizer webauthn` calls. They create a credential and then get it, and they check `clientDataJSON` type, challenge, and origin, the ES256 attestation and assertion signatures, the AAGUID bytes, and state mode `0600`. A second case uses `residentKey: "discouraged"` and checks that the assertion JSON has no `userHandle` while the signature still verifies. On macOS a third case creates discoverable and non-discoverable credentials with Secure Enclave keys, gets them again from a reopened state file, and checks that the file holds no private key for them. It skips when the Secure Enclave cannot create a key, as in most VMs.
 
 `make test` then runs `node extension/origin-select.test.js`. That test loads `extension/origin-select.js`, the function the service worker uses to choose the caller origin, and checks that an iframe load does not replace the tab's top origin and that a frame which actually called WebAuthn does.
 
@@ -235,4 +240,7 @@ The WebAuthn checks call `transactWebAuthn`, the same function `fidolizer webaut
 - The AAGUID stays `7e0a6c3d-1b94-4e58-9f27-8c4d5a6b7e10`.
 - Attestation is packed basic with a self-signed certificate. Relying parties that require an attestation CA in the FIDO metadata service will reject it.
 - One process owns the state file. Two `serve` or `webauthn` processes on the same path will race.
-- The state file is the credential store. Filesystem access to it is access to the keys.
+- The state file is the credential store. Filesystem access to it is access to the `file` keys.
+- `--keys se` keys are bound to this Mac's Secure Enclave. Copying the state file to another machine, or restoring it from a backup onto new hardware, loses them.
+- A Secure Enclave key does not leave the enclave, but any process running as the same user can load the blob from the state file and ask the enclave to sign.
+- The attestation key and the wrap key stay in the state file with either backend.

@@ -582,4 +582,14 @@ std::vector<std::uint8_t> tokenMac(int protocol, std::span<const std::uint8_t> t
   return {full.begin(), full.end()};
 }
 
+#if !defined(__APPLE__)
+EnclaveKey enclaveGenerate() { cryptoFail("Secure Enclave keys need macOS"); }
+
+P256Public enclavePublic(std::span<const std::uint8_t>) { cryptoFail("Secure Enclave keys need macOS"); }
+
+std::vector<std::uint8_t> enclaveSign(std::span<const std::uint8_t>, std::span<const std::uint8_t>) {
+  cryptoFail("Secure Enclave keys need macOS");
+}
+#endif
+
 }  // namespace fidolizer

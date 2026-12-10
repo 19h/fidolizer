@@ -50,6 +50,7 @@ Usage:
 Options:
   --state PATH     State file (default: ~/.fidolizer/authenticator.cbor)
   --up MODE        prompt, auto, or deny (default: prompt)
+  --keys BACKEND   file or se, where new credential keys live (default: file)
   --vid 0xNNNN     USB vendor id (default: 0x1209)
   --pid 0xNNNN     USB product id (default: 0xF1D2)
   --pin PIN        PIN for set-pin / change-pin
@@ -148,10 +149,21 @@ fidolizer::PresenceMode parseMode(std::string_view text) {
   throw std::runtime_error("unknown --up mode");
 }
 
+fidolizer::KeyBackend parseKeys(std::string_view text) {
+  if (text == "file") return fidolizer::KeyBackend::File;
+  if (text != "se") throw std::runtime_error("unknown --keys backend");
+#if defined(__APPLE__)
+  return fidolizer::KeyBackend::Enclave;
+#else
+  throw std::runtime_error("--keys se needs the macOS Secure Enclave");
+#endif
+}
+
 struct Options {
   std::string command{"serve"};
   std::filesystem::path state{defaultState()};
   fidolizer::PresenceMode up{fidolizer::PresenceMode::Prompt};
+  fidolizer::KeyBackend keys{fidolizer::KeyBackend::File};
   std::uint16_t vid{fidolizer::kDefaultVendorId};
   std::uint16_t pid{fidolizer::kDefaultProductId};
   std::string pin;
@@ -163,6 +175,7 @@ struct Options {
 Options parseArgs(int argc, char** argv) {
   Options options;
   if (const char* env = std::getenv("FIDOLIZER_UP")) options.up = parseMode(env);
+  if (const char* env = std::getenv("FIDOLIZER_KEYS")) options.keys = parseKeys(env);
   std::vector<std::string> positionals;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
@@ -177,6 +190,8 @@ Options parseArgs(int argc, char** argv) {
       options.state = need("--state");
     } else if (arg == "--up") {
       options.up = parseMode(need("--up"));
+    } else if (arg == "--keys") {
+      options.keys = parseKeys(need("--keys"));
     } else if (arg == "--vid") {
       auto value = parseHex(need("--vid"));
       if (!value || *value > 0xffff) throw std::runtime_error("bad --vid");
@@ -281,7 +296,7 @@ int runWebAuthn(const Options& options) {
   std::signal(SIGPIPE, SIG_IGN);
   auto store = fidolizer::StateStore::open(options.state);
   fidolizer::Presence presence(options.up);
-  fidolizer::Authenticator authenticator(store, presence);
+  fidolizer::Authenticator authenticator(store, presence, options.keys);
   while (true) {
     std::uint8_t header[4];
     if (!readExact(STDIN_FILENO, header, sizeof(header))) return 0;
@@ -334,7 +349,7 @@ int main(int argc, char** argv) {
     const Options options = parseArgs(argc, argv);
     auto store = fidolizer::StateStore::open(options.state);
     fidolizer::Presence presence(options.up);
-    fidolizer::Authenticator authenticator(store, presence);
+    fidolizer::Authenticator authenticator(store, presence, options.keys);
 
     if (options.command == "info") {
       printInfo(store);

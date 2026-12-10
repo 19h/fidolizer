@@ -44,6 +44,18 @@ class P256Key {
   void wipe();
 };
 
+// P-256 key held by the macOS Secure Enclave. `blob` is the enclave's sealed
+// key: it signs only on this Mac and does not contain the private key.
+struct EnclaveKey {
+  std::vector<std::uint8_t> blob;
+  P256Public pub;
+};
+
+EnclaveKey enclaveGenerate();
+P256Public enclavePublic(std::span<const std::uint8_t> blob);
+// SHA-256 then ECDSA, ASN.1 DER signature, like P256Key::sign.
+std::vector<std::uint8_t> enclaveSign(std::span<const std::uint8_t> blob, std::span<const std::uint8_t> message);
+
 bool verifyEs256(const P256Public& pub, std::span<const std::uint8_t> message,
                  std::span<const std::uint8_t> der_signature);
 bool verifyEs256Certificate(std::span<const std::uint8_t> cert_der,
